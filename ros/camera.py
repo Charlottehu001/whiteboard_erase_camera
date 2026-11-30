@@ -9,8 +9,22 @@ Interface (node name: whiteboard_camera)
       could not be inspected (no fresh image, markers not visible).
       response.message is JSON:
         {"ink_present": bool,
-         "regions": [[x_mm, y_mm, r_mm], ...],   # whiteboard frame
-         "ink_area_mm2": float, "unobserved_fraction": float, ...}
+         "boxes": [[x_min, y_min, x_max, y_max], ...],  # one rectangle per group of ink, mm
+         "regions": [[x_mm, y_mm, r_mm], ...],   # circles covering the ink, whiteboard frame
+         "ink_area_mm2": float, "unobserved_fraction": float,
+         "roi": [[x, y], ...] or null,          # the region that was inspected
+         "drawing_area": [x_min, y_min, x_max, y_max], "px_per_mm": float, ...}
+  topic    ~/set_roi       std_msgs/Float32MultiArray  (subscribed)
+      Restrict the inspection to a region chosen by the user, e.g. in the web
+      UI. data = [x_min, y_min, x_max, y_max] in whiteboard millimetres, or a
+      polygon [x1, y1, x2, y2, ...] with at least 3 corners. Empty data = whole
+      drawing area. The region stays active until it is changed or cleared;
+      every ~/detect answer says which region it used ("roi").
+  service  ~/clear_roi     std_srvs/Trigger            back to the whole drawing area
+  topic    ~/board_image   sensor_msgs/Image
+      Plain top-down view of the drawing area, for a UI to draw the region on.
+      Pixel (u, v) is the board point x = x_min + (u + 0.5) / px_per_mm,
+      y = y_min + (v + 0.5) / px_per_mm. Published at every detection.
   topic    ~/ink_present   std_msgs/Bool               published after each detection
   topic    ~/ink_regions   std_msgs/Float32MultiArray  N x 3 array of [x_mm, y_mm, r_mm]
   topic    ~/debug_image   sensor_msgs/Image           rectified view with the result drawn in
@@ -45,7 +59,15 @@ from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import Bool, Float32MultiArray, MultiArrayDimension
 from std_srvs.srv import Trigger
 
-from whiteboard_camera import RectificationError, WhiteboardInspector, draw_camera_view, draw_debug, undistort
+from whiteboard_camera import (
+    RectificationError,
+    WhiteboardInspector,
+    draw_camera_view,
+    draw_debug,
+    normalize_roi,
+    undistort,
+)
+from whiteboard_camera.pipeline import roi_mask
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -104,6 +126,7 @@ class WhiteboardCameraNode(Node):
 
         self.latest_image = None       # sensor_msgs/Image
         self.latest_received = None    # node time when it arrived
+        self.roi = None                # region to inspect (N x 2, mm); None = whole drawing area
         self.camera_matrix = None
         self.dist_coeffs = None
 
@@ -118,6 +141,9 @@ class WhiteboardCameraNode(Node):
         self.pub_view = self.create_publisher(Image, "~/camera_view", 1)
         self.create_service(Trigger, "~/detect", self.on_detect)
         self.create_service(Trigger, "~/save_reference", self.on_save_reference)
+        self.pub_board = self.create_publisher(Image, "~/board_image", 1)
+        self.create_subscription(Float32MultiArray, "~/set_roi", self.on_set_roi, 10)
+        self.create_service(Trigger, "~/clear_roi", self.on_clear_roi)
 
         rate = float(self.get_parameter("detect_rate_hz").value)
         if rate > 0.0:
@@ -133,6 +159,30 @@ class WhiteboardCameraNode(Node):
                 "no reference image: broad faint residue will not be detected. "
                 "With a clean board at the photo pose, call ~/save_reference"
             )
+
+    def on_set_roi(self, msg: Float32MultiArray):
+        """Region chosen by the user. A region that is invalid is rejected and the old one kept."""
+        try:
+            polygon = normalize_roi(list(msg.data))
+            roi_mask(polygon, self.inspector.cfg)  # must overlap the drawing area
+        except ValueError as error:
+            self.get_logger().error(f"set_roi rejected, keeping the previous region: {error}")
+            return
+        self.roi = polygon
+        if polygon is None:
+            self.get_logger().info("inspecting the whole drawing area")
+        else:
+            lo, hi = polygon.min(axis=0), polygon.max(axis=0)
+            self.get_logger().info(
+                f"inspecting only the region x {lo[0]:.0f} to {hi[0]:.0f} mm, y {lo[1]:.0f} to {hi[1]:.0f} mm "
+                f"({len(polygon)} corners)"
+            )
+
+    def on_clear_roi(self, request, response):
+        self.roi = None
+        response.success, response.message = True, "inspecting the whole drawing area"
+        self.get_logger().info(response.message)
+        return response
 
     def on_image(self, msg: Image):
         self.latest_image = msg
@@ -166,7 +216,7 @@ class WhiteboardCameraNode(Node):
         if image is None:
             return False, error
         try:
-            result = self.inspector.inspect(image, self.camera_matrix, self.dist_coeffs)
+            result = self.inspector.inspect(image, self.camera_matrix, self.dist_coeffs, roi=self.roi)
         except (RectificationError, ValueError) as error:
             self.publish_camera_view(image)
             return False, str(error)
@@ -178,7 +228,7 @@ class WhiteboardCameraNode(Node):
             )
         if result.unobserved_fraction > 0.05:
             self.get_logger().warn(
-                f"{100 * result.unobserved_fraction:.0f} % of the drawing area is hidden or in glare"
+                f"{100 * result.unobserved_fraction:.0f} % of the inspected region is hidden or in glare"
             )
 
         self.pub_present.publish(Bool(data=result.ink_present))
@@ -189,6 +239,8 @@ class WhiteboardCameraNode(Node):
         ]
         regions.data = [float(v) for circle in result.regions for v in circle]
         self.pub_regions.publish(regions)
+        if self.pub_board.get_subscription_count() > 0:
+            self.pub_board.publish(bgr_to_image_msg(result.rectified, self.latest_image.header))
         if self.pub_debug.get_subscription_count() > 0:
             debug = draw_debug(result, self.inspector.cfg)
             self.pub_debug.publish(bgr_to_image_msg(debug, self.latest_image.header))
@@ -198,7 +250,11 @@ class WhiteboardCameraNode(Node):
         ok, outcome = self.detect()
         response.success = ok
         if ok:
-            response.message = json.dumps(outcome.to_dict())
+            cfg = self.inspector.cfg
+            answer = outcome.to_dict()
+            answer["drawing_area"] = [cfg.x_min, cfg.y_min, cfg.x_max, cfg.y_max]
+            answer["px_per_mm"] = cfg.px_per_mm
+            response.message = json.dumps(answer)
         else:
             response.message = json.dumps({"error": outcome})
             self.get_logger().error(f"detect failed: {outcome}")

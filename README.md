@@ -17,8 +17,13 @@ erasing by the robot; see [Lab checklist](#lab-checklist).
 | Output | Type | Meaning |
 |---|---|---|
 | ink present | bool | Ink was found in the drawing area |
+| ink boxes | list of `(x_min, y_min, x_max, y_max)` | One rectangle per group of ink, the tight bounding box of that ink. Millimetres in the whiteboard frame. Meant for the eraser: wipe each box with parallel passes instead of the whole board |
 | ink regions | list of `(x, y, r)` | Circles that together cover all ink. Millimetres in the whiteboard frame. `r` is the radius of the ink itself, without the eraser width |
-| unobserved fraction | float | Share of the drawing area that could not be checked (glare, gripper in the way) |
+| unobserved fraction | float | Share of the inspected area that could not be checked (glare, gripper in the way) |
+
+The inspected area is the whole drawing area, or a region chosen by the user
+(rectangle or polygon, e.g. drawn in the web UI); see
+[Inspecting only a region chosen by the user](#inspecting-only-a-region-chosen-by-the-user).
 
 This interface is a draft and still has to be agreed with the owners of
 `trajectory.py`.
@@ -50,6 +55,27 @@ camera image ──► locate board ──► rectify ──► segment ink ─�
 4. **Circles** ([regions.py](whiteboard_camera/regions.py)). The board is split
    into grid cells of roughly the eraser width. Each cell containing ink yields
    the smallest circle around its ink pixels.
+5. **Boxes** (same file). Ink blobs closer together than `regions.merge_gap_mm`
+   (about the eraser width) form one group and get one bounding box; blobs
+   farther apart get separate boxes, so the empty board between two drawings is
+   not wiped. Overlapping boxes are merged.
+
+### Boxes or circles for erasing
+
+Both describe the same ink; the erase routine can use either.
+
+| | Boxes | Circles |
+|---|---|---|
+| Fits the eraser | Yes: straight parallel passes over a rectangle | Less: many small targets |
+| Number of items | One per drawing | One per 40 mm grid cell with ink |
+| Wasted wiping | High for a diagonal stroke, whose box is mostly empty | Low, they follow the stroke |
+
+Measured on the lab image of 2026-11-23 (one stroke of about 13 cm on the
+530 x 340 mm area, [docs/lab_test_ink_boxes.png](docs/lab_test_ink_boxes.png)):
+the whole area is 1802 cm2, the one box is 106 x 101 mm = 108 cm2 (6 % of the
+area, about 11 % with a 40 mm eraser margin), the six circles cover 49 cm2. For
+a drawing that fills the board the boxes merge into one that is close to the
+whole area, so there is no saving in that case.
 
 ## Setup
 
@@ -133,6 +159,52 @@ ros2 service call /whiteboard_camera/save_reference std_srvs/srv/Trigger
 This stores the clean board as `data/reference.png`; the node uses it from then
 on, also after a restart.
 
+### Inspecting only a region chosen by the user
+
+By default the whole drawing area is inspected. The web UI (or any other node)
+can restrict the inspection to a region the user draws, so that erasing and
+checking concern only that part of the board. Ink outside the region is
+ignored: it is not reported and does not make `ink_present` true.
+
+```bash
+~/code/whiteboard_camera/scripts/lab_roi.sh 180 200 330 345     # rectangle: x_min y_min x_max y_max, in mm
+~/code/whiteboard_camera/scripts/lab_roi.sh 150 110 290 110 290 195   # polygon: x1 y1 x2 y2 x3 y3 ...
+~/code/whiteboard_camera/scripts/lab_roi.sh clear               # whole drawing area again
+~/code/whiteboard_camera/scripts/lab_check.sh                   # detect; prints the region that was used
+```
+
+From code, publish the region on `/whiteboard_camera/set_roi` and then call
+`/whiteboard_camera/detect` as before; `set_region` in
+[ros/client_example.py](ros/client_example.py) can be copied. Every answer
+contains `"roi"`, the corners of the region that was really used (`null` = whole
+area), so the caller can verify it.
+
+How it behaves:
+
+- Coordinates are whiteboard millimetres, the same frame as the results.
+- The region stays active until it is changed or cleared; it is not stored
+  across a restart of the node.
+- A region partly outside the drawing area is clipped to it. A region
+  completely outside, with no area, or with invalid numbers is rejected: the
+  previous region stays active and the reason is written to `output/node.log`.
+- A stroke crossing the border is reported up to the border (accurate to one
+  pixel of the top-down view, 0.5 mm).
+- `unobserved_fraction` refers to the region.
+- In the live view the part outside the region is dimmed and the region is
+  outlined in white.
+
+For the web UI: subscribe to `/whiteboard_camera/board_image` to show the board.
+Its pixel `(u, v)` is the board point `x = x_min + (u + 0.5) / px_per_mm`,
+`y = y_min + (v + 0.5) / px_per_mm`; `x_min`, `y_min` and `px_per_mm` are in
+every detect answer as `"drawing_area"` and `"px_per_mm"`. A rectangle dragged
+on that image converts directly to the four numbers for `set_roi`.
+
+Checked on the lab image of 2026-11-23 (one stroke on the board): with a
+region around the stroke the result is the same as for the whole area
+([docs/lab_region_with_ink.png](docs/lab_region_with_ink.png)); with a region
+on a clean part the result is `ink_present: false` although the stroke is
+still on the board ([docs/lab_region_clean.png](docs/lab_region_clean.png)).
+
 ### Procedure for a check
 
 1. Arm at the photo pose and at rest; hands, pen and eraser out of the camera's
@@ -204,7 +276,7 @@ FCI and automatic execution need EXEC mode.
 ```bash
 python scripts/make_synthetic.py                    # test images -> data/synthetic/
 python scripts/inspect_image.py data/synthetic/drawing.png --show
-pytest                                              # 24 tests
+pytest                                              # 29 tests
 ```
 
 `inspect_image.py` prints the result and writes two pictures to `output/`:
@@ -236,12 +308,15 @@ message types, so no custom interface package has to be built.
 
 | Name | Type | Description |
 |---|---|---|
-| `~/detect` (service) | `std_srvs/Trigger` | Inspect the latest image. `success` is false if there is no image younger than 1 s or the board was not found. `message` is JSON: `{"ink_present": bool, "regions": [[x, y, r], ...], "ink_area_mm2": ..., "unobserved_fraction": ..., ...}` |
+| `~/detect` (service) | `std_srvs/Trigger` | Inspect the latest image. `success` is false if there is no image younger than 1 s or the board was not found. `message` is JSON: `{"ink_present": bool, "boxes": [[x_min, y_min, x_max, y_max], ...], "regions": [[x, y, r], ...], "ink_area_mm2": ..., "unobserved_fraction": ..., ...}` |
 | `~/save_reference` (service) | `std_srvs/Trigger` | Store the current view as the clean-board reference and use it from now on. Call with a clean board at the photo pose |
 | `~/ink_present` (topic) | `std_msgs/Bool` | Published after every detection |
 | `~/ink_regions` (topic) | `std_msgs/Float32MultiArray` | N x 3 array of `[x_mm, y_mm, r_mm]` |
 | `~/debug_image` (topic) | `sensor_msgs/Image` | Rectified view with the result drawn in |
 | `~/camera_view` (topic) | `sensor_msgs/Image` | Camera image with detected markers and the outline of the drawing area. Published at every detection attempt, also when the board was not found |
+| `~/set_roi` (topic, subscribed) | `std_msgs/Float32MultiArray` | Inspect only a region chosen by the user. `data` = `[x_min, y_min, x_max, y_max]` in whiteboard millimetres, or a polygon `[x1, y1, x2, y2, ...]` with at least 3 corners. Empty `data` = whole drawing area. Stays active until changed |
+| `~/clear_roi` (service) | `std_srvs/Trigger` | Back to the whole drawing area |
+| `~/board_image` (topic) | `sensor_msgs/Image` | Plain top-down view of the drawing area for a UI to draw the region on, published at every detection |
 
 Parameters: `config_path`, `reference_path` (default `data/reference.png`,
 used if the file exists, `none` = never), `image_topic`
@@ -361,7 +436,7 @@ whiteboard_camera/         the pipeline (no ROS dependency)
 scripts/                   make_synthetic, inspect_image, save_reference, make_markers,
                            pick_polygon (gripper mask), estimate_layout (marker
                            positions from images), lab_start / lab_stop / lab_view /
-                           lab_check (lab session helpers), read_pose (robot joint
+                           lab_check / lab_roi (lab session helpers), read_pose (robot joint
                            angles through FCI, needs pylibfranka)
 docs/                      result pictures of the lab tests
 ros/camera.py              ROS 2 node
@@ -428,3 +503,16 @@ tests/test_pipeline.py     tests on synthetic images
   use: a small drawing gave `ink present: True` with 6 regions, after wiping
   `ink present: False` (screenshots in docs/). The module now detects
   reliably whether there is ink on the board at the photo pose.
+- 2026-11-30: Added bounding boxes of the ink as a second output next to the
+  circles (`boxes` in the service answer, blue in the debug view,
+  `regions.merge_gap_mm` in the config), so the eraser can wipe a rectangle per
+  drawing instead of the whole board. Checked on the saved lab images: the
+  stroke gives one box of 106 x 101 mm (6 % of the drawing area), the wiped
+  board gives no box. 27 tests. Not yet run on the live camera or used by the
+  erase routine.
+  Added a user-chosen inspection region for the web UI: rectangle or polygon
+  in whiteboard millimetres sent on `~/set_roi`, cleared with `~/clear_roi`;
+  ink outside it is ignored. `~/board_image` gives the UI a plain top-down
+  view to draw the region on. Tested with the fake camera through ROS 2
+  (set, reject an invalid region, polygon, clear) and on the saved lab image.
+  29 tests. Not yet connected to the real web UI or run on the live camera.

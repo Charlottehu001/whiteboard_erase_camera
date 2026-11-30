@@ -8,6 +8,7 @@ from .pipeline import (
     draw_camera_view,
     draw_debug,
     load_camera_info,
+    normalize_roi,
     save_camera_info,
     undistort,
 )
@@ -22,6 +23,7 @@ __all__ = [
     "draw_camera_view",
     "draw_debug",
     "load_camera_info",
+    "normalize_roi",
     "save_camera_info",
     "undistort",
 ]

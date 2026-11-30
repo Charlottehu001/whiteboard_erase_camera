@@ -236,3 +236,116 @@ def test_spare_marker_with_the_same_id_is_ignored():
         result = WhiteboardInspector(CFG).inspect(with_spare)
         assert result.reprojection_rms_mm < 0.5
         assert abs(result.reprojection_rms_mm - reference.reprojection_rms_mm) < 0.05
+
+
+def test_boxes_cover_all_ink_and_separate_distant_drawings():
+    from whiteboard_camera.regions import boxes_cover, mask_to_boxes
+
+    # Two drawings far apart, each made of strokes close to each other.
+    left = [Stroke([(30.0, 40.0), (90.0, 40.0)], "red"), Stroke([(30.0, 70.0), (90.0, 70.0)], "red")]
+    right = [Stroke([(200.0, 120.0), (270.0, 170.0)], "blue")]
+    truth = ground_truth_mask(CFG, left + right)
+    result = WhiteboardInspector(CFG).inspect(render_scene(CFG, CAMERA, left + right))
+
+    assert len(result.boxes) == 2
+    assert (boxes_cover(result.ink_mask, result.boxes, CFG) | ~result.ink_mask).all()
+    assert recall(boxes_cover(truth, result.boxes, CFG), truth) > 0.98
+    (ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1) = result.boxes
+    # Left group: both strokes in one box, about 60 x 33 mm (30 mm apart, 3 mm wide).
+    assert abs(ax0 - 28.5) < 2 and abs(ax1 - 91.5) < 2 and abs(ay0 - 38.5) < 2 and abs(ay1 - 71.5) < 2
+    assert abs(bx0 - 198.5) < 2.5 and abs(bx1 - 271.5) < 2.5 and abs(by0 - 118.5) < 2.5 and abs(by1 - 171.5) < 2.5
+    # Far less than the whole board has to be wiped.
+    area = sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1 in result.boxes)
+    assert area < 0.15 * (CFG.x_max - CFG.x_min) * (CFG.y_max - CFG.y_min)
+    assert result.to_dict()["boxes"] == [list(b) for b in result.boxes]
+
+
+def test_boxes_merge_gap_and_empty_board():
+    from whiteboard_camera.regions import mask_to_boxes
+
+    w, h = CFG.canvas_size
+    mask = np.zeros((h, w), bool)
+    assert mask_to_boxes(mask, CFG) == []
+    s = CFG.px_per_mm
+    mask[int(20 * s) : int(30 * s), int(20 * s) : int(30 * s)] = True       # blob A
+    mask[int(20 * s) : int(30 * s), int(50 * s) : int(60 * s)] = True       # 20 mm right of A
+    mask[int(120 * s) : int(130 * s), int(20 * s) : int(30 * s)] = True     # 90 mm below A
+    assert len(mask_to_boxes(mask, replace(CFG, merge_gap_mm=40.0))) == 2    # A and its neighbour share a box
+    assert len(mask_to_boxes(mask, replace(CFG, merge_gap_mm=10.0))) == 3
+    assert len(mask_to_boxes(mask, replace(CFG, merge_gap_mm=200.0))) == 1
+    merged = mask_to_boxes(mask, replace(CFG, merge_gap_mm=40.0))[0]
+    assert merged == (20.0, 20.0, 60.0, 30.0)
+    # With the y axis pointing up the same pixels give boxes with y_min < y_max too.
+    for x0, y0, x1, y1 in mask_to_boxes(mask, replace(CFG, y_axis_up=True)):
+        assert x0 < x1 and y0 < y1
+
+
+def test_overlapping_boxes_are_merged():
+    from whiteboard_camera.regions import mask_to_boxes
+
+    # An L shape and a dot inside its bounding box but far from the ink: the
+    # boxes of the two groups would overlap, so they must come back as one.
+    w, h = CFG.canvas_size
+    s = CFG.px_per_mm
+    mask = np.zeros((h, w), bool)
+    mask[int(20 * s) : int(170 * s), int(20 * s) : int(24 * s)] = True
+    mask[int(166 * s) : int(170 * s), int(20 * s) : int(170 * s)] = True
+    mask[int(40 * s) : int(44 * s), int(140 * s) : int(144 * s)] = True
+    boxes = mask_to_boxes(mask, replace(CFG, merge_gap_mm=20.0))
+    assert boxes == [(20.0, 20.0, 170.0, 170.0)]
+
+
+def test_custom_region_limits_the_inspection():
+    from whiteboard_camera.regions import boxes_cover
+
+    left = [Stroke([(30.0, 40.0), (90.0, 40.0)], "red")]
+    right = [Stroke([(200.0, 120.0), (270.0, 170.0)], "blue")]
+    image = render_scene(CFG, CAMERA, left + right)
+    inspector = WhiteboardInspector(CFG)
+
+    whole = inspector.inspect(image)
+    assert whole.roi is None and len(whole.boxes) == 2
+
+    # Rectangle around the left drawing only: the right one is ignored.
+    result = inspector.inspect(image, roi=(10.0, 20.0, 120.0, 70.0))
+    assert result.ink_present is True
+    assert len(result.boxes) == 1 and result.boxes[0][2] < 100
+    assert all(x < 100 for x, _, _ in result.regions)
+    assert result.to_dict()["roi"] == [[10.0, 20.0], [120.0, 20.0], [120.0, 70.0], [10.0, 70.0]]
+
+    # Region on a clean part of the board: clean, although there is ink elsewhere.
+    clean = inspector.inspect(image, roi=(120.0, 20.0, 190.0, 100.0))
+    assert clean.ink_present is False and clean.regions == [] and clean.boxes == []
+
+    # Corner order does not matter, and a region may stick out of the drawing area.
+    swapped = inspector.inspect(image, roi=(120.0, 70.0, -50.0, 20.0))
+    assert swapped.boxes == result.boxes
+
+    # Polygon (triangle) around the right drawing.
+    triangle = inspector.inspect(image, roi=[(180.0, 100.0), (290.0, 100.0), (290.0, 190.0)])
+    assert triangle.ink_present is True and all(x > 180 for x, _, _ in triangle.regions)
+    assert not (triangle.ink_mask & ~triangle.roi_mask).any()
+
+    # A stroke crossing the border is reported only up to the border.
+    cut = inspector.inspect(image, roi=(10.0, 20.0, 60.0, 70.0))
+    assert cut.ink_present is True and cut.boxes[0][2] <= 60.0 + 1.0 / CFG.px_per_mm  # one pixel
+
+
+def test_custom_region_unobserved_fraction_and_errors():
+    image = render_scene(CFG, CAMERA, glare=GLARE)
+    inspector = WhiteboardInspector(CFG)
+    whole = inspector.inspect(image)
+    assert whole.unobserved_fraction > 0.01
+    # A region away from the glare is fully observed; one inside it is mostly not.
+    ys, xs = np.nonzero(whole.unobserved_mask)
+    cx, cy = xs.mean() / CFG.px_per_mm, ys.mean() / CFG.px_per_mm
+    assert inspector.inspect(image, roi=(cx - 4, cy - 4, cx + 4, cy + 4)).unobserved_fraction > 0.5
+    free = ~whole.unobserved_mask
+    fy, fx = np.argwhere(free[20:60, 20:60])[0] + 20
+    assert inspector.inspect(image, roi=(fx / 2 - 2, fy / 2 - 2, fx / 2 + 2, fy / 2 + 2)).unobserved_fraction < 0.2
+
+    for bad in [(1000.0, 1000.0, 1100.0, 1100.0), (10.0, 10.0, 10.0, 50.0), (1.0, 2.0, 3.0), [(0, 0), (1, float("nan")), (2, 2)]]:
+        with pytest.raises(ValueError):
+            inspector.inspect(image, roi=bad)
+    # Empty region = whole drawing area.
+    assert inspector.inspect(image, roi=[]).roi is None

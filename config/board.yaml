@@ -53,6 +53,9 @@ regions:
   # Ink is grouped by grid cells of this size, one circle per cell.
   # Choose roughly the eraser width.
   cell_mm: 40.0
+  # Bounding boxes: ink blobs closer together than this share one box, blobs
+  # farther apart get their own. Choose roughly the eraser width.
+  merge_gap_mm: 40.0
 
 # Polygons in RAW IMAGE pixels that never show the board, e.g. the gripper
 # fingers. The camera is fixed to the gripper, so they are always at the same

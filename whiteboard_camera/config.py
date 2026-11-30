@@ -40,14 +40,15 @@ class BoardConfig:
     saturation_level: int = 250
 
     cell_mm: float = 40.0
+    merge_gap_mm: float = 40.0
 
     image_ignore_polygons: tuple = ()
 
     def __post_init__(self):
         if self.x_max <= self.x_min or self.y_max <= self.y_min:
             raise ValueError("board: x_max/y_max must be larger than x_min/y_min")
-        if self.px_per_mm <= 0 or self.marker_size_mm <= 0 or self.cell_mm <= 0:
-            raise ValueError("px_per_mm, markers.size_mm and regions.cell_mm must be positive")
+        if self.px_per_mm <= 0 or self.marker_size_mm <= 0 or self.cell_mm <= 0 or self.merge_gap_mm <= 0:
+            raise ValueError("px_per_mm, markers.size_mm, regions.cell_mm and regions.merge_gap_mm must be positive")
         if not 0.0 < self.min_darkness < 1.0:
             raise ValueError("segmentation.min_darkness must be between 0 and 1")
         if len(self.marker_centers_mm) < 2:
@@ -135,6 +136,8 @@ def load_config(path: str | Path) -> BoardConfig:
         kwargs["saturation_level"] = int(seg["saturation_level"])
     if "cell_mm" in regions:
         kwargs["cell_mm"] = float(regions["cell_mm"])
+    if "merge_gap_mm" in regions:
+        kwargs["merge_gap_mm"] = float(regions["merge_gap_mm"])
     polygons = raw.get("image_ignore_polygons") or []
     kwargs["image_ignore_polygons"] = tuple(
         tuple((float(p[0]), float(p[1])) for p in poly) for poly in polygons
