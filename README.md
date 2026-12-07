@@ -1,16 +1,61 @@
 # Whiteboard Camera Module
 
-Camera part of the group project "Franka Research 3 (FR3) draws and erases on a whiteboard".
-The module looks at the whiteboard and reports whether ink is left and where,
-so the erase routine can check its result and erase again only where needed.
+Camera module of **EraseBot**, a group project in which a Franka Research 3
+(FR3) draws an SVG on a whiteboard with a pen and then erases it again. This
+repository is my part of that project: the module that looks at the whiteboard
+and reports whether ink is left and where, so the robot can check its own
+erasing and go back only to the spots that are still dirty.
 
-**Status (2026-11-23):** working on the real setup (FR3, RealSense D435 at the
-gripper, whiteboard flat on the table). At the photo pose the module reports
-correctly whether there is ink on the board: clean board -> no ink, a drawing
--> ink with its regions, after wiping -> no ink again. See
-[Running it in the lab](#running-it-in-the-lab). Still open: other pen colours,
-smeared boards, threshold tuning, the link to the robot's coordinate frame and
-erasing by the robot; see [Lab checklist](#lab-checklist).
+[![EraseBot drawing and erasing "IMPL"](docs/erasebot_draw_and_erase.gif)](docs/erasebot_draw_and_erase.mp4)
+
+*The complete system drawing and erasing "IMPL" (time-lapse; full video, 3 min
+14 s: [docs/erasebot_draw_and_erase.mp4](docs/erasebot_draw_and_erase.mp4)).
+The small black squares on the board are the ArUco markers this module uses to
+locate the board.*
+
+## Part of the EraseBot project
+
+EraseBot was built by a team of six students (Group B) in the course IMPL at
+TUM, winter semester 2026/27. My teammates wrote the robot side: a 1 kHz torque
+controller on `pylibfranka` with Cartesian impedance and force control, the SVG
+drawing pipeline, the user interface, a MuJoCo simulation and the 3D-printed
+pen and eraser tool. That code is hosted on the university GitLab and is not
+part of this repository; the video above shows the team's complete system.
+
+**My contribution** is the `whiteboard_camera` package in this repository:
+
+- locating the board from four ArUco markers with a homography,
+- detecting leftover ink by comparison with a photo of the clean board,
+- reporting the ink as bounding boxes in board millimetres,
+- a synthetic image generator and automated tests for all of it,
+- the first bring-up of the RealSense on the FR3: measured marker layout, a
+  camera pose that keeps the ceiling-light glare off the drawing area, the
+  clean-board reference and the first detection tests on the real board.
+
+**How the final system uses it.** The package is imported unchanged as a Python
+package (the final system runs without ROS and reads the camera with
+`pyrealsense2`).
+
+1. The board is calibrated by touching the corners of the ArUco markers with
+   the pen tip. The robot's board frame and this module's whiteboard frame are
+   then the same frame, so the results need no conversion.
+2. After erasing, the robot moves to its home pose, where the RealSense on the
+   wrist sees the whole board.
+3. This package compares the image with the clean-board photo and returns the
+   bounding boxes of the ink that is left, in board millimetres.
+4. The robot erases exactly those boxes again with more force, for at most
+   three extra rounds, either asking the user before each round or
+   automatically.
+
+The ROS 2 node in [ros/](ros/) was the module's first interface and was used
+for the lab bring-up described below. The final system does not use it.
+
+**Status (2026-12-07):** integrated in the final EraseBot system as described
+above. The rest of this README documents the module on its own: how it works,
+how to run it without hardware, and the lab notes from its development
+([Running it in the lab](#running-it-in-the-lab), [Work log](#work-log)). Not
+done within this module: tuning on other pen colours and smeared boards, see
+[Known limitations](#known-limitations).
 
 ## What it delivers
 
@@ -516,3 +561,9 @@ tests/test_pipeline.py     tests on synthetic images
   view to draw the region on. Tested with the fake camera through ROS 2
   (set, reject an invalid region, polygon, clear) and on the saved lab image.
   29 tests. Not yet connected to the real web UI or run on the live camera.
+
+- 2026-12-07: The package was integrated unchanged into the group's final
+  EraseBot system (camera check after erasing with up to three extra erase
+  rounds on the reported boxes; board frame shared with the robot by touching
+  the marker corners). README: project context, my contribution, how the final
+  system uses the module, demo video of the complete system.
